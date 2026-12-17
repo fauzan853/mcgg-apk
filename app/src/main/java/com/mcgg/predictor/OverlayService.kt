@@ -318,8 +318,8 @@ class OverlayService : Service() {
             minBtn.text = if (isMinimized) " [ + ] " else " [ - ] "
         }
 
-        overlayView.addView(headerBar)
-        overlayView.addView(webView)
+        overlayView?.addView(headerBar)
+        overlayView?.addView(webView)
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
