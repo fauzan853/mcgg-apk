@@ -39,40 +39,40 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 
 class OverlayService : Service() {
 
-    private lateinit var windowManager: WindowManager
-    private lateinit var overlayView: LinearLayout
-    private lateinit var webView: WebView
-    private lateinit var statusText: TextView
-    private var isMinimized = false
-
-    // MediaProjection & OCR Variables
-    private var mediaProjection: MediaProjection? = null
-    private var virtualDisplay: VirtualDisplay? = null
-    private var imageReader: ImageReader? = null
-    private var screenWidth = 2720
-    private var screenHeight = 1224
-    private var screenDensity = 320
-
-    private val handler = Handler(Looper.getMainLooper())
-    private val textRecognizer by lazy {
-        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-    }
-
-    private var isScanning = false
-    private var lastDetectedName = ""
-    private var lastScanTime = 0L
-
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForegroundNotification()
-
-        val resultCode = intent?.getIntExtra("RESULT_CODE", Activity.RESULT_CANCELED) ?: Activity.RESULT_CANCELED
-        @Suppress("DEPRECATION")
-        val data: Intent? = intent?.getParcelableExtra("RESULT_DATA")
-
-        if (resultCode == Activity.RESULT_OK && data != null && mediaProjection == null) {
-            startMediaProjection(resultCode, data)
+        // WebView mode mini & ramping khusus overlay HP (langsung fokus Prediksi #1 + 1-Klik)
+        webView = WebView(this).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.textZoom = 65
+            settings.cacheMode = WebSettings.LOAD_DEFAULT
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    // Sembunyikan header besar, footer, HUD sekunder, & rapatkan padding agar pas di layar MCGG
+                    val miniCssJs = """
+                        (function() {
+                            if (document.getElementById('mcgg-mini-style')) return;
+                            var style = document.createElement('style');
+                            style.id = 'mcgg-mini-style';
+                            style.innerHTML = `
+                                header, footer { display: none !important; }
+                                main { padding: 8px !important; max-width: 100% !important; }
+                                main > * + * { margin-top: 8px !important; }
+                                section { padding: 10px !important; border-radius: 12px !important; }
+                                #predictionCardsContainer > div:nth-child(n+2) { display: none !important; }
+                                #predictionCardsContainer { grid-template-columns: 1fr !important; gap: 6px !important; }
+                                #allAliveGrid { grid-template-columns: repeat(4, minmax(0, 1fr)) !important; gap: 4px !important; }
+                                #historyTimelineContainer, #accuracySummaryBadge { font-size: 10px !important; }
+                            `;
+                            document.head.appendChild(style);
+                        })();
+                    """.trimIndent()
+                    view?.evaluateJavascript(miniCssJs, null)
+                }
+            }
+            setBackgroundColor(Color.TRANSPARENT)
+            loadUrl("file:///android_asset/index.html")
+            layoutParams = LinearLayout.LayoutParams(560, 680)
         }
 
         return START_NOT_STICKY
