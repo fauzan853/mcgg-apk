@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -71,15 +72,142 @@ class OverlayService : Service() {
             handler.post {
                 stopScreenCaptureResources()
                 if (!isServiceDestroyed) {
-                consecutiveFailures = 0
-                statusText.text = "OCR Aktif"
+                    try {
+                        statusText.text = "OCR Nonaktif"
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForegroundNotification()
+        try {
+            val resultCode = intent?.getIntExtra("RESULT_CODE", 0) ?: 0
+            @Suppress("DEPRECATION")
+            val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent?.getParcelableExtra("RESULT_DATA", Intent::class.java)
+            } else {
+                intent?.getParcelableExtra("RESULT_DATA")
             }
 
-            startAutoScanLoop()
+            if (resultCode != 0 && resultData != null) {
+                startMediaProjection(resultCode, resultData)
+            } else if (mediaProjection != null && imageReader != null) {
+                consecutiveFailures = 0
+                statusText.text = "OCR Aktif"
+                startAutoScanLoop()
+            } else {
+                statusText.text = "OCR Ready"
+            }
         } catch (_: Exception) {
             isScanning = false
             scheduleRetryScan("Scan Gagal -> Ulang...")
         }
+        return START_STICKY
+    }
+
+    private fun startForegroundNotification() {
+        try {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    channelId,
+                    "MCGG Predictor OCR Service",
+                    NotificationManager.IMPORTANCE_LOW
+                )
+                manager.createNotificationChannel(channel)
+            }
+
+            val notification: Notification = NotificationCompat.Builder(this, channelId)
+                .setContentTitle("MCGG Predictor OCR")
+                .setContentText("Layanan overlay dan pemindaian layar aktif")
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .setOngoing(true)
+                .build()
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    101,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+            } else {
+                startForeground(101, notification)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun startMediaProjection(resultCode: Int, data: Intent) {
+        stopScreenCaptureResources()
+        val wm = windowManager ?: (getSystemService(WINDOW_SERVICE) as WindowManager)
+        windowManager = wm
+
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay.getRealMetrics(metrics)
+        screenWidth = maxOf(metrics.widthPixels, metrics.heightPixels).coerceAtLeast(1280)
+        screenHeight = minOf(metrics.widthPixels, metrics.heightPixels).coerceAtLeast(720)
+        screenDensity = metrics.densityDpi.coerceAtLeast(160)
+
+        val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val projection = projectionManager.getMediaProjection(resultCode, data) ?: return
+        mediaProjection = projection
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            projection.registerCallback(projectionCallback, handler)
+        } else {
+            try {
+                projection.registerCallback(projectionCallback, handler)
+            } catch (_: Exception) {
+            }
+        }
+
+        val reader = ImageReader.newInstance(screenWidth, screenHeight, PixelFormat.RGBA_8888, 2)
+        imageReader = reader
+
+        virtualDisplay = projection.createVirtualDisplay(
+            "MCGGScoreboardCapture",
+            screenWidth,
+            screenHeight,
+            screenDensity,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            reader.surface,
+            null,
+            handler
+        )
+
+        consecutiveFailures = 0
+        statusText.text = "OCR Aktif"
+        startAutoScanLoop()
+    }
+
+    private fun stopScreenCaptureResources() {
+        isScanning = false
+        try {
+            virtualDisplay?.release()
+        } catch (_: Exception) {
+        }
+        virtualDisplay = null
+
+        try {
+            imageReader?.close()
+        } catch (_: Exception) {
+        }
+        imageReader = null
+
+        try {
+            mediaProjection?.unregisterCallback(projectionCallback)
+        } catch (_: Exception) {
+        }
+        try {
+            mediaProjection?.stop()
+        } catch (_: Exception) {
+        }
+        mediaProjection = null
     }
 
     private fun scheduleRetryScan(reasonLabel: String) {
