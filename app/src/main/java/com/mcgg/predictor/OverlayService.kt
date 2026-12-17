@@ -39,40 +39,47 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 
 class OverlayService : Service() {
 
-        // WebView mode mini & ramping khusus overlay HP (langsung fokus Prediksi #1 + 1-Klik)
-        webView = WebView(this).apply {
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.textZoom = 65
-            settings.cacheMode = WebSettings.LOAD_DEFAULT
-            webViewClient = object : WebViewClient() {
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    super.onPageFinished(view, url)
-                    // Sembunyikan header besar, footer, HUD sekunder, & rapatkan padding agar pas di layar MCGG
-                    val miniCssJs = """
-                        (function() {
-                            if (document.getElementById('mcgg-mini-style')) return;
-                            var style = document.createElement('style');
-                            style.id = 'mcgg-mini-style';
-                            style.innerHTML = `
-                                header, footer { display: none !important; }
-                                main { padding: 8px !important; max-width: 100% !important; }
-                                main > * + * { margin-top: 8px !important; }
-                                section { padding: 10px !important; border-radius: 12px !important; }
-                                #predictionCardsContainer > div:nth-child(n+2) { display: none !important; }
-                                #predictionCardsContainer { grid-template-columns: 1fr !important; gap: 6px !important; }
-                                #allAliveGrid { grid-template-columns: repeat(4, minmax(0, 1fr)) !important; gap: 4px !important; }
-                                #historyTimelineContainer, #accuracySummaryBadge { font-size: 10px !important; }
-                            `;
-                            document.head.appendChild(style);
-                        })();
-                    """.trimIndent()
-                    view?.evaluateJavascript(miniCssJs, null)
-                }
+    private var windowManager: WindowManager? = null
+    private var overlayView: LinearLayout? = null
+    private lateinit var webView: WebView
+    private lateinit var statusText: TextView
+
+    private var isMinimized = false
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+    private var screenWidth = 2720
+    private var screenHeight = 1224
+    private var screenDensity = 480
+    private var isScanning = false
+    private var lastDetectedName = ""
+    private var lastScanTime = 0L
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val textRecognizer by lazy {
+        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForegroundNotification()
+
+        val resultCode = intent?.getIntExtra("RESULT_CODE", Activity.RESULT_CANCELED)
+            ?: Activity.RESULT_CANCELED
+        @Suppress("DEPRECATION")
+        val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent?.getParcelableExtra("RESULT_DATA", Intent::class.java)
+        } else {
+            intent?.getParcelableExtra("RESULT_DATA")
+        }
+
+        if (resultCode == Activity.RESULT_OK && resultData != null) {
+            try {
+                startMediaProjection(resultCode, resultData)
+            } catch (_: Exception) {
+                statusText.text = "OCR Error"
             }
-            setBackgroundColor(Color.TRANSPARENT)
-            loadUrl("file:///android_asset/index.html")
-            layoutParams = LinearLayout.LayoutParams(560, 680)
         }
 
         return START_NOT_STICKY
@@ -102,7 +109,7 @@ class OverlayService : Service() {
     private fun startMediaProjection(resultCode: Int, data: Intent) {
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
-        windowManager.defaultDisplay.getRealMetrics(metrics)
+        windowManager?.defaultDisplay?.getRealMetrics(metrics)
         // Paksa orientasi landscape (sesuai layar game MCGG 1.5K: 2720 x 1224)
         screenWidth = maxOf(metrics.widthPixels, metrics.heightPixels)
         screenHeight = minOf(metrics.widthPixels, metrics.heightPixels)
@@ -132,7 +139,7 @@ class OverlayService : Service() {
                 if (!isScanning && mediaProjection != null) {
                     captureAndScan()
                 }
-                handler.postDelayed(this, 1800) // Scan setiap 1.8 detik
+                handler.postDelayed(this, 1800)
             }
         }, 1500)
     }
@@ -181,7 +188,7 @@ class OverlayService : Service() {
                 .addOnFailureListener {
                     isScanning = false
                 }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             try { image.close() } catch (_: Exception) {}
             isScanning = false
         }
@@ -191,7 +198,6 @@ class OverlayService : Service() {
         val lines = text.split("\n").map { it.trim() }.filter { it.length >= 2 }
         if (lines.isEmpty()) return
 
-        // Ambil kandidat nama/baris pertama yang terbaca jelas
         val candidate = lines.firstOrNull { line ->
             line.any { it.isLetter() }
         } ?: return
@@ -224,7 +230,6 @@ class OverlayService : Service() {
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
-        // Container Utama Overlay
         overlayView = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
@@ -235,7 +240,6 @@ class OverlayService : Service() {
             setPadding(8, 8, 8, 8)
         }
 
-        // Header Bar (Bisa digeser / drag)
         val headerBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -274,19 +278,40 @@ class OverlayService : Service() {
         headerBar.addView(minBtn)
         headerBar.addView(closeBtn)
 
-        // WebView lebih ramping & pas untuk layar 1.5K (1224x2720)
         webView = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
-            settings.textZoom = 70
+            settings.textZoom = 65
             settings.cacheMode = WebSettings.LOAD_DEFAULT
-            webViewClient = WebViewClient()
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    val miniCssJs = """
+                        (function() {
+                            if (document.getElementById('mcgg-mini-style')) return;
+                            var style = document.createElement('style');
+                            style.id = 'mcgg-mini-style';
+                            style.innerHTML = `
+                                header, footer { display: none !important; }
+                                main { padding: 8px !important; max-width: 100% !important; }
+                                main > * + * { margin-top: 8px !important; }
+                                section { padding: 10px !important; border-radius: 12px !important; }
+                                #predictionCardsContainer > div:nth-child(n+2) { display: none !important; }
+                                #predictionCardsContainer { grid-template-columns: 1fr !important; gap: 6px !important; }
+                                #allAliveGrid { grid-template-columns: repeat(4, minmax(0, 1fr)) !important; gap: 4px !important; }
+                                #historyTimelineContainer, #accuracySummaryBadge { font-size: 10px !important; }
+                            `;
+                            document.head.appendChild(style);
+                        })();
+                    """.trimIndent()
+                    view?.evaluateJavascript(miniCssJs, null)
+                }
+            }
             setBackgroundColor(Color.TRANSPARENT)
             loadUrl("file:///android_asset/index.html")
-            layoutParams = LinearLayout.LayoutParams(680, 820)
+            layoutParams = LinearLayout.LayoutParams(560, 680)
         }
 
-        // Tombol Minimize / Expand agar tidak menghalangi layar saat war
         minBtn.setOnClickListener {
             isMinimized = !isMinimized
             webView.visibility = if (isMinimized) View.GONE else View.VISIBLE
@@ -308,7 +333,6 @@ class OverlayService : Service() {
             y = 180
         }
 
-        // Logika Geser (Drag) Jendela Overlay
         var initialX = 0
         var initialY = 0
         var initialTouchX = 0f
@@ -326,14 +350,14 @@ class OverlayService : Service() {
                 MotionEvent.ACTION_MOVE -> {
                     params.x = initialX + (event.rawX - initialTouchX).toInt()
                     params.y = initialY + (event.rawY - initialTouchY).toInt()
-                    windowManager.updateViewLayout(overlayView, params)
+                    windowManager?.updateViewLayout(overlayView, params)
                     true
                 }
                 else -> false
             }
         }
 
-        windowManager.addView(overlayView, params)
+        windowManager?.addView(overlayView, params)
     }
 
     override fun onDestroy() {
@@ -343,8 +367,12 @@ class OverlayService : Service() {
         imageReader?.close()
         mediaProjection?.stop()
         textRecognizer.close()
-        if (::overlayView.isInitialized) {
-            windowManager.removeView(overlayView)
+        overlayView?.let { view ->
+            try {
+                windowManager?.removeView(view)
+            } catch (_: Exception) {
+            }
         }
+        overlayView = null
     }
 }
