@@ -57,6 +57,8 @@ class OverlayService : Service() {
     private var isServiceDestroyed = false
     private var lastDetectedName = ""
     private var lastScanTime = 0L
+    private var consecutiveFailures = 0
+    private var retryRunnable: Runnable? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private val textRecognizer by lazy {
@@ -69,116 +71,45 @@ class OverlayService : Service() {
             handler.post {
                 stopScreenCaptureResources()
                 if (!isServiceDestroyed) {
-                    statusText.text = "Scan Off"
-                }
+                consecutiveFailures = 0
+                statusText.text = "OCR Aktif"
             }
-        }
-    }
-
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForegroundServiceNotification()
-
-        try {
-            val resultCode = intent?.getIntExtra("RESULT_CODE", 0) ?: 0
-            @Suppress("DEPRECATION")
-            val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent?.getParcelableExtra("RESULT_DATA", Intent::class.java)
-            } else {
-                intent?.getParcelableExtra("RESULT_DATA")
-            }
-
-            if (resultCode != 0 && resultData != null) {
-                startMediaProjection(resultCode, resultData)
-            }
-        } catch (_: Exception) {
-            if (!isServiceDestroyed) {
-                statusText.text = "OCR Ready"
-            }
-        }
-
-        return START_STICKY
-    }
-
-    private fun startForegroundServiceNotification() {
-        try {
-            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && manager != null) {
-                val channel = NotificationChannel(
-                    channelId,
-                    "MCGG Predictor Auto-Scan",
-                    NotificationManager.IMPORTANCE_LOW
-                )
-                manager.createNotificationChannel(channel)
-            }
-
-            val notification: Notification = NotificationCompat.Builder(this, channelId)
-                .setContentTitle("MCGG Predictor OCR Aktif")
-                .setContentText("Memantau ronde dan memprediksi lawan berikutnya")
-                .setSmallIcon(android.R.drawable.ic_menu_view)
-                .setOngoing(true)
-                .build()
-
-            startForeground(101, notification)
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun startMediaProjection(resultCode: Int, data: Intent) {
-        try {
-            stopScreenCaptureResources()
-
-            val metrics = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            val display = windowManager?.defaultDisplay
-            if (display != null) {
-                @Suppress("DEPRECATION")
-                display.getRealMetrics(metrics)
-            } else {
-                resources.displayMetrics.let {
-                    metrics.widthPixels = it.widthPixels
-                    metrics.heightPixels = it.heightPixels
-                    metrics.densityDpi = it.densityDpi
-                }
-            }
-
-            // Orientasi landscape untuk layar 1.5K (2720 x 1224)
-            screenWidth = maxOf(metrics.widthPixels, metrics.heightPixels).coerceAtLeast(640)
-            screenHeight = minOf(metrics.widthPixels, metrics.heightPixels).coerceAtLeast(360)
-            screenDensity = if (metrics.densityDpi > 0) metrics.densityDpi else 480
-
-            val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
-            val projection = projectionManager?.getMediaProjection(resultCode, data) ?: return
-            mediaProjection = projection
-
-            // Wajib pada Android 14+ sebelum memanggil createVirtualDisplay
-            projection.registerCallback(projectionCallback, handler)
-
-            val reader = ImageReader.newInstance(screenWidth, screenHeight, PixelFormat.RGBA_8888, 2)
-            imageReader = reader
-
-            virtualDisplay = projection.createVirtualDisplay(
-                "MCGGScreenCapture",
-                screenWidth,
-                screenHeight,
-                screenDensity,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                reader.surface,
-                null,
-                null
-            )
 
             startAutoScanLoop()
         } catch (_: Exception) {
             isScanning = false
-            if (!isServiceDestroyed) {
-                statusText.text = "Scan Gagal"
-            }
+            scheduleRetryScan("Scan Gagal -> Ulang...")
         }
     }
 
+    private fun scheduleRetryScan(reasonLabel: String) {
+        if (isServiceDestroyed) return
+        consecutiveFailures++
+        val retryDelay = if (consecutiveFailures >= 3) 3500L else 1500L
+        try {
+            statusText.text = reasonLabel
+        } catch (_: Exception) {
+        }
+        retryRunnable?.let { handler.removeCallbacks(it) }
+        val nextTask = Runnable {
+            if (isServiceDestroyed) return@Runnable
+            if (mediaProjection == null || imageReader == null) {
+                try {
+                    statusText.text = "OCR Ready"
+                } catch (_: Exception) {
+                }
+                return@Runnable
+            }
+            if (!isScanning) {
+                captureAndScan()
+            }
+        }
+        retryRunnable = nextTask
+        handler.postDelayed(nextTask, retryDelay)
+    }
+
     private fun startAutoScanLoop() {
+        retryRunnable?.let { handler.removeCallbacks(it) }
         handler.removeCallbacksAndMessages(null)
         handler.postDelayed(object : Runnable {
             override fun run() {
@@ -189,17 +120,23 @@ class OverlayService : Service() {
                     }
                 } catch (_: Exception) {
                     isScanning = false
+                    scheduleRetryScan("Scan Gagal -> Ulang...")
                 }
                 if (!isServiceDestroyed) {
                     handler.postDelayed(this, 2200)
                 }
             }
-        }, 1800)
+        }, 1200)
     }
 
     private fun captureAndScan() {
         if (isServiceDestroyed) return
-        val reader = imageReader ?: return
+        val reader = imageReader
+        if (reader == null) {
+            isScanning = false
+            scheduleRetryScan("Scan Gagal -> Ulang...")
+            return
+        }
         var image: Image? = null
         isScanning = true
 
@@ -207,6 +144,7 @@ class OverlayService : Service() {
             image = reader.acquireLatestImage()
             if (image == null) {
                 isScanning = false
+                scheduleRetryScan("Scan Gagal -> Ulang...")
                 return
             }
 
@@ -214,6 +152,7 @@ class OverlayService : Service() {
             if (planes.isEmpty()) {
                 image.close()
                 isScanning = false
+                scheduleRetryScan("Scan Gagal -> Ulang...")
                 return
             }
 
@@ -221,27 +160,39 @@ class OverlayService : Service() {
             buffer.rewind()
             val pixelStride = planes[0].pixelStride
             val rowStride = planes[0].rowStride
-            val rowPadding = (rowStride - pixelStride * screenWidth).coerceAtLeast(0)
-            val bitmapWidth = screenWidth + (if (pixelStride > 0) rowPadding / pixelStride else 0)
+            val imgW = image.width.coerceAtLeast(1)
+            val imgH = image.height.coerceAtLeast(1)
+            val rowPadding = (rowStride - pixelStride * imgW).coerceAtLeast(0)
+            val bitmapWidth = imgW + (if (pixelStride > 0) rowPadding / pixelStride else 0)
 
-            val fullBitmap = Bitmap.createBitmap(
+            val rawBitmap = Bitmap.createBitmap(
                 bitmapWidth.coerceAtLeast(1),
-                screenHeight.coerceAtLeast(1),
+                imgH,
                 Bitmap.Config.ARGB_8888
             )
-            fullBitmap.copyPixelsFromBuffer(buffer)
+            rawBitmap.copyPixelsFromBuffer(buffer)
             image.close()
             image = null
 
+            val fullBitmap = if (rawBitmap.width != imgW) {
+                val clean = Bitmap.createBitmap(rawBitmap, 0, 0, imgW, imgH)
+                rawBitmap.recycle()
+                clean
+            } else {
+                rawBitmap
+            }
+
             // Crop area scoreboard kanan khusus 1.5K landscape (2720x1224)
-            // x: 80% - 96%, y: 7% - 76%
-            val cropX = (screenWidth * 0.80).toInt().coerceIn(0, (fullBitmap.width - 1).coerceAtLeast(0))
-            val cropY = (screenHeight * 0.07).toInt().coerceIn(0, (fullBitmap.height - 1).coerceAtLeast(0))
-            val cropW = (screenWidth * 0.16).toInt().coerceAtLeast(1).coerceAtMost(fullBitmap.width - cropX)
-            val cropH = (screenHeight * 0.69).toInt().coerceAtLeast(1).coerceAtMost(fullBitmap.height - cropY)
+            // x: 78% - 97%, y: 6% - 80% agar nama & status scoreboard terbaca penuh
+            val cropX = (fullBitmap.width * 0.78).toInt().coerceIn(0, (fullBitmap.width - 1).coerceAtLeast(0))
+            val cropY = (fullBitmap.height * 0.06).toInt().coerceIn(0, (fullBitmap.height - 1).coerceAtLeast(0))
+            val cropW = (fullBitmap.width * 0.19).toInt().coerceAtLeast(1).coerceAtMost(fullBitmap.width - cropX)
+            val cropH = (fullBitmap.height * 0.74).toInt().coerceAtLeast(1).coerceAtMost(fullBitmap.height - cropY)
 
             val croppedBitmap = if (cropW > 10 && cropH > 10) {
-                Bitmap.createBitmap(fullBitmap, cropX, cropY, cropW, cropH)
+                val cropped = Bitmap.createBitmap(fullBitmap, cropX, cropY, cropW, cropH)
+                fullBitmap.recycle()
+                cropped
             } else {
                 fullBitmap
             }
@@ -250,19 +201,31 @@ class OverlayService : Service() {
             textRecognizer.process(inputImage)
                 .addOnSuccessListener { visionText ->
                     try {
+                        croppedBitmap.recycle()
+                    } catch (_: Exception) {
+                    }
+                    try {
                         if (!isServiceDestroyed) {
                             val rawText = visionText.text.trim()
                             if (rawText.isNotEmpty()) {
                                 processOcrResult(rawText)
+                            } else {
+                                scheduleRetryScan("Scan Gagal -> Ulang...")
                             }
                         }
                     } catch (_: Exception) {
+                        scheduleRetryScan("Scan Gagal -> Ulang...")
                     } finally {
                         isScanning = false
                     }
                 }
                 .addOnFailureListener {
+                    try {
+                        croppedBitmap.recycle()
+                    } catch (_: Exception) {
+                    }
                     isScanning = false
+                    scheduleRetryScan("Scan Gagal -> Ulang...")
                 }
         } catch (_: Exception) {
             try {
@@ -270,60 +233,56 @@ class OverlayService : Service() {
             } catch (_: Exception) {
             }
             isScanning = false
+            scheduleRetryScan("Scan Gagal -> Ulang...")
         }
     }
 
     private fun processOcrResult(text: String) {
-        val lines = text.split("\n").map { it.trim() }.filter { it.length >= 2 }
-        if (lines.isEmpty()) return
-
-        val candidate = lines.firstOrNull { line ->
-            line.any { it.isLetter() }
-        } ?: return
-
-        val now = System.currentTimeMillis()
-        if (candidate != lastDetectedName || (now - lastScanTime) > 8000) {
-            lastDetectedName = candidate
-            lastScanTime = now
-
-            handler.post {
-                if (isServiceDestroyed) return@post
-                try {
-                    statusText.text = "OCR: $candidate"
-                    val safeName = candidate.replace("\\", "\\\\").replace("'", "\\'").replace("\"", "\\\"")
-                    webView.evaluateJavascript(
-                        "if(typeof recordFightByName === 'function'){ recordFightByName('$safeName'); }",
-                        null
-                    )
-                } catch (_: Exception) {
-                }
+        val ignoredTokens = setOf("hp", "lv", "lvl", "win", "lose", "pvp", "ghost", "mirror", "100")
+        val lines = text.split("\n")
+            .map { it.trim() }
+            .filter { line ->
+                val cleanLower = line.lowercase()
+                line.length >= 2 &&
+                    line.any { it.isLetter() } &&
+                    cleanLower !in ignoredTokens &&
+                    !line.all { it.isDigit() || it == '-' || it == '+' }
             }
+        if (lines.isEmpty()) {
+            scheduleRetryScan("Scan Gagal -> Ulang...")
+            return
         }
-    }
 
-    private fun stopScreenCaptureResources() {
-        try {
-            virtualDisplay?.release()
-        } catch (_: Exception) {
+        val candidate = lines.firstOrNull()
+        if (candidate.isNullOrBlank()) {
+            scheduleRetryScan("Scan Gagal -> Ulang...")
+            return
         }
-        virtualDisplay = null
+
+        consecutiveFailures = 0
+        lastDetectedName = candidate
+        lastScanTime = System.currentTimeMillis()
+        statusText.text = "OCR: $candidate"
+
+        val safeJsName = candidate
+            .replace("\\", "\\\\")
+            .replace("'", "\\'")
+            .replace("\"", "\\\"")
+            .replace("\n", " ")
 
         try {
-            imageReader?.close()
+            val jsCode = """
+                (function() {
+                    var input = document.getElementById('opponentNameInput');
+                    if (input) {
+                        input.value = '$safeJsName';
+                        input.dispatchEvent(new Event('input', { bubbles: true }));
+                    }
+                })();
+            """.trimIndent()
+            webView.evaluateJavascript(jsCode, null)
         } catch (_: Exception) {
         }
-        imageReader = null
-
-        try {
-            mediaProjection?.unregisterCallback(projectionCallback)
-        } catch (_: Exception) {
-        }
-        try {
-            mediaProjection?.stop()
-        } catch (_: Exception) {
-        }
-        mediaProjection = null
-        isScanning = false
     }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
@@ -471,6 +430,7 @@ class OverlayService : Service() {
     override fun onDestroy() {
         isServiceDestroyed = true
         super.onDestroy()
+        retryRunnable?.let { handler.removeCallbacks(it) }
         handler.removeCallbacksAndMessages(null)
         stopScreenCaptureResources()
         try {
